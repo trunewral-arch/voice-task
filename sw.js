@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kanban-voice-v3.0';
+const CACHE_NAME = 'kanban-voice-v3.2';
 const ASSETS = [
   './',
   './index.html',
@@ -30,8 +30,13 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
-  // Never intercept ntfy.sh buffer calls or non-GET calls
-  if (e.request.url.includes('ntfy.sh') || e.request.method !== 'GET') {
+  // Never intercept sync backend calls (ntfy.sh, Google Apps Script) or non-GET calls
+  if (
+    e.request.url.includes('ntfy.sh') ||
+    e.request.url.includes('script.google.com') ||
+    e.request.url.includes('googleusercontent.com') ||
+    e.request.method !== 'GET'
+  ) {
     return;
   }
 

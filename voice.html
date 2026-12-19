@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#0F172A">
   <title>Голосовой пульт — Канбан</title>
 
-  <link rel="manifest" href="manifest.json?v=3.0">
+  <link rel="manifest" href="manifest.json?v=3.2">
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png?v=3.0">
   <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png?v=3.0">
   <link rel="apple-touch-icon" href="apple-touch-icon.png?v=3.0">
@@ -67,7 +67,7 @@
       align-items: center;
       justify-content: space-between;
       padding: 4px 6px;
-      shrink: 0;
+      flex-shrink: 0;
     }
 
     .title-row {
@@ -571,6 +571,17 @@
         </small>
       </div>
 
+      <div class="form-group">
+        <label class="form-label" for="syncUrlInput">URL Google Таблицы (Apps Script):</label>
+        <div style="display:flex; gap:8px; margin-bottom:4px;">
+          <input id="syncUrlInput" type="url" class="form-input" style="flex:1; min-width:0; height:44px; font-size:12.5px; font-family:monospace; padding:8px 12px;" placeholder="https://script.google.com/macros/s/.../exec">
+          <button id="btnPasteSyncUrl" type="button" style="height:44px; padding:0 14px; background:#1E293B; border:1px solid var(--border); color:#60A5FA; border-radius:12px; font-weight:600; font-size:12.5px; white-space:nowrap; cursor:pointer;" title="Вставить URL из буфера">📋 Вставить</button>
+        </div>
+        <small style="color:var(--text-muted); font-size:11px; display:block; line-height:1.35;">
+          Если заполнено — задачи уходят напрямую в вашу Google Таблицу (без 12-часового лимита и блокировок).
+        </small>
+      </div>
+
       <div style="display:flex; gap:8px; margin-top:16px;">
         <button id="btnSyncQueue" class="modal-btn" style="background:#334155; flex:1;">Отправить очередь</button>
         <button id="btnSaveSettings" class="modal-btn" style="flex:1;">Сохранить</button>
@@ -906,13 +917,54 @@
     }
 
     /* ==========================================================================
-       4. Offline Queue & Transport (ntfy.sh REST API)
+       4. Offline Queue & Transport (Google Apps Script / ntfy.sh fallback)
        ========================================================================== */
     const STORAGE_QUEUE_KEY = 'kanban_voice_offline_queue';
     const STORAGE_TOPIC_KEY = 'kanban_sync_ntfy_topic';
+    const STORAGE_URL_KEY = 'kanban_sync_webhook_url';
     const DEFAULT_TOPIC = '';
+    const SYNC_TIMEOUT_MS = 15000;
+
+    function sanitizeSyncUrl(raw) {
+      if (typeof raw !== 'string') return '';
+      const trimmed = raw.trim();
+      if (!trimmed) return '';
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+        return parsed.toString();
+      } catch {
+        return '';
+      }
+    }
+
+    function getSyncUrl() {
+      try {
+        return sanitizeSyncUrl(localStorage.getItem(STORAGE_URL_KEY) || '');
+      } catch {
+        return '';
+      }
+    }
+
+    function setSyncUrl(url) {
+      const clean = sanitizeSyncUrl(url || '');
+      try {
+        if (clean) {
+          localStorage.setItem(STORAGE_URL_KEY, clean);
+        } else {
+          localStorage.removeItem(STORAGE_URL_KEY);
+        }
+      } catch {}
+      return clean;
+    }
 
     function generateRandomTopic() {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const bytes = new Uint8Array(8);
+        window.crypto.getRandomValues(bytes);
+        const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+        return 'kanban-' + hex;
+      }
       const chars = 'abcdef0123456789';
       let rand = '';
       for (let i = 0; i < 16; i++) {
@@ -923,19 +975,32 @@
 
     function initTopicFromUrl() {
       try {
-        // 1. Check URL hash (e.g. #topic=SECRET_KEY) - never sent to server, 100% private
+        // 1. Check URL hash (e.g. #topic=SECRET_KEY&url=...) - never sent to server, 100% private
         const hash = window.location.hash;
         if (hash) {
-          const match = hash.match(/topic=([a-zA-Z0-9_-]+)/);
-          if (match && match[1]) {
-            setSyncTopic(match[1]);
+          const hashParams = new URLSearchParams(hash.slice(1));
+          const hashUrl = hashParams.get('url');
+          if (hashUrl) {
+            setSyncUrl(hashUrl);
+          }
+          const hashTopic = hashParams.get('topic') || (hash.match(/topic=([a-zA-Z0-9_-]+)/) || [])[1];
+          const cleanHashTopic = (hashTopic || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+          if (cleanHashTopic) {
+            setSyncTopic(cleanHashTopic);
             // Clear URL hash immediately so secret is not visible or stored in history
             history.replaceState(null, '', window.location.pathname + window.location.search);
-            return match[1];
+            return cleanHashTopic;
+          }
+          if (hashUrl) {
+            history.replaceState(null, '', window.location.pathname + window.location.search);
           }
         }
-        // 2. Check query string (e.g. ?topic=SECRET_KEY)
+        // 2. Check query string (e.g. ?topic=SECRET_KEY&url=...)
         const params = new URLSearchParams(window.location.search);
+        const queryUrl = params.get('url');
+        if (queryUrl) {
+          setSyncUrl(queryUrl);
+        }
         const queryTopic = params.get('topic');
         if (queryTopic) {
           const clean = queryTopic.trim().replace(/[^a-zA-Z0-9_-]/g, '');
@@ -995,8 +1060,8 @@
         const queue = this.getQueue();
         const item = {
           ...taskPayload,
-          id: 'vtask_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
-          createdAt: Date.now()
+          id: taskPayload.id || ('vtask_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)),
+          createdAt: taskPayload.createdAt || Date.now()
         };
         queue.push(item);
         this.saveQueue(queue);
@@ -1013,38 +1078,101 @@
         if (!topic) {
           throw new Error('TOPIC_NOT_SET');
         }
-        const url = 'https://ntfy.sh/' + encodeURIComponent(topic);
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Title': taskPayload.target,
-            'Tags': 'microphone,inbox'
-          },
-          body: JSON.stringify(taskPayload)
-        });
-        if (!res.ok) {
-          throw new Error('HTTP ' + res.status);
+        const syncUrl = getSyncUrl();
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), SYNC_TIMEOUT_MS) : null;
+
+        try {
+          if (syncUrl) {
+            const res = await fetch(syncUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'text/plain;charset=utf-8'
+              },
+              body: JSON.stringify({
+                topic: topic,
+                id: taskPayload.id,
+                target: taskPayload.target,
+                text: taskPayload.text,
+                createdAt: taskPayload.createdAt
+              }),
+              signal: controller ? controller.signal : undefined
+            });
+            if (!res.ok) {
+              throw new Error('HTTP ' + res.status);
+            }
+            const rawText = await res.text();
+            try {
+              const parsed = JSON.parse(rawText);
+              if (parsed && parsed.ok === false) {
+                throw new Error(parsed.error || 'SHEETS_ERROR');
+              }
+            } catch (parseErr) {
+              if (parseErr instanceof SyntaxError) {
+                throw new Error('Неверный ответ таблицы (проверьте доступ Веб-приложения: Все)');
+              }
+              throw parseErr;
+            }
+            return;
+          }
+
+          const url = 'https://ntfy.sh/' + encodeURIComponent(topic);
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Title': taskPayload.target,
+              'Tags': 'microphone,inbox'
+            },
+            body: JSON.stringify(taskPayload),
+            signal: controller ? controller.signal : undefined
+          });
+          if (!res.ok) {
+            throw new Error('HTTP ' + res.status);
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') {
+            throw new Error('Таймаут сети (15 сек)');
+          }
+          throw err;
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
         }
       }
 
       async syncAll() {
-        if (this.isSyncing) return;
+        if (this.isSyncing) {
+          return { sentCount: 0, failedCount: 0, busy: true, lastError: '' };
+        }
         const queue = this.getQueue();
-        if (queue.length === 0) return;
-
-        this.isSyncing = true;
-        const remaining = [];
-
-        for (const item of queue) {
-          try {
-            await this.sendTaskDirectly(item);
-          } catch (e) {
-            remaining.push(item);
-          }
+        if (queue.length === 0) {
+          return { sentCount: 0, failedCount: 0, busy: false, lastError: '' };
         }
 
-        this.saveQueue(remaining);
-        this.isSyncing = false;
+        this.isSyncing = true;
+        const sentIds = new Set();
+        let failedCount = 0;
+        let lastError = '';
+
+        try {
+          for (const item of queue) {
+            try {
+              await this.sendTaskDirectly(item);
+              sentIds.add(item.id);
+            } catch (e) {
+              failedCount++;
+              lastError = (e && e.message) ? e.message : String(e || 'Ошибка сети');
+            }
+          }
+
+          // Re-read current queue so tasks added during async network calls are never wiped
+          const latestQueue = this.getQueue();
+          const remaining = latestQueue.filter(item => !sentIds.has(item.id));
+          this.saveQueue(remaining);
+        } finally {
+          this.isSyncing = false;
+        }
+
+        return { sentCount: sentIds.size, failedCount, busy: false, lastError };
       }
     }
 
@@ -1112,8 +1240,10 @@
           }
 
           const task = {
+            id: 'vtask_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
             target: activeTarget,
-            text: finalText.trim()
+            text: finalText.trim(),
+            createdAt: Date.now()
           };
 
           if (!getSyncTopic()) {
@@ -1127,12 +1257,16 @@
           }
 
           // Try instant send; if offline or fails -> enqueue to localStorage
+          if (undoTimer) clearTimeout(undoTimer);
           try {
             await queue.sendTaskDirectly(task);
+            lastCreatedTaskId = null;
+            bannerUndoBtn.style.display = 'none';
             playDingDingSuccess();
             triggerHaptic('success');
             bannerIcon.innerText = '✅';
             bannerText.innerText = `Отправлено: ${finalText}`;
+            undoTimer = setTimeout(resetBanner, 3000);
           } catch (err) {
             const enqueued = queue.enqueue(task);
             lastCreatedTaskId = enqueued.id;
@@ -1140,15 +1274,13 @@
             triggerHaptic('offline');
             bannerIcon.innerText = '💾';
             bannerText.innerText = `Сохранено в память (офлайн): ${finalText}`;
+            // Undo is meaningful only for offline queue before it gets sent
+            bannerUndoBtn.style.display = 'block';
+            undoTimer = setTimeout(() => {
+              bannerUndoBtn.style.display = 'none';
+              resetBanner();
+            }, 4500);
           }
-
-          // Show Undo button for 4.5 seconds
-          bannerUndoBtn.style.display = 'block';
-          if (undoTimer) clearTimeout(undoTimer);
-          undoTimer = setTimeout(() => {
-            bannerUndoBtn.style.display = 'none';
-            resetBanner();
-          }, 4500);
         },
         onError: (err) => {
           liveBanner.classList.remove('recording');
@@ -1342,10 +1474,12 @@
       const btnSettings = document.getElementById('btnSettings');
       const modalCloseBtn = document.getElementById('modalCloseBtn');
       const topicInput = document.getElementById('topicInput');
+      const syncUrlInput = document.getElementById('syncUrlInput');
       const btnSaveSettings = document.getElementById('btnSaveSettings');
       const btnSyncQueue = document.getElementById('btnSyncQueue');
       const btnGenTopic = document.getElementById('btnGenTopic');
       const btnPasteTopic = document.getElementById('btnPasteTopic');
+      const btnPasteSyncUrl = document.getElementById('btnPasteSyncUrl');
 
       if (btnGenTopic) {
         btnGenTopic.addEventListener('click', () => {
@@ -1372,8 +1506,26 @@
         });
       }
 
+      if (btnPasteSyncUrl && syncUrlInput) {
+        btnPasteSyncUrl.addEventListener('click', async () => {
+          try {
+            const clipText = await navigator.clipboard.readText();
+            if (clipText) {
+              const clean = sanitizeSyncUrl(clipText);
+              if (clean) {
+                syncUrlInput.value = clean;
+                triggerHaptic('success');
+                return;
+              }
+            }
+          } catch (e) {}
+          syncUrlInput.focus();
+        });
+      }
+
       btnSettings.addEventListener('click', () => {
         topicInput.value = getSyncTopic();
+        if (syncUrlInput) syncUrlInput.value = getSyncUrl();
         settingsModal.classList.add('open');
       });
 
@@ -1389,24 +1541,63 @@
       btnSaveSettings.addEventListener('click', () => {
         const saved = setSyncTopic(topicInput.value);
         topicInput.value = saved;
+        if (syncUrlInput) {
+          syncUrlInput.value = setSyncUrl(syncUrlInput.value);
+        }
         triggerHaptic('success');
         playDingDingSuccess();
         closeModal();
       });
 
+      async function runQueueSyncWithFeedback() {
+        if (undoTimer) clearTimeout(undoTimer);
+        bannerUndoBtn.style.display = 'none';
+        bannerIcon.innerText = '⏳';
+        bannerText.innerText = 'Отправка очереди...';
+        const res = await queue.syncAll();
+        if (res.busy) return;
+        if (res.sentCount > 0 && res.failedCount === 0) {
+          playDingDingSuccess();
+          triggerHaptic('success');
+          bannerIcon.innerText = '✅';
+          bannerText.innerText = `Отправлено из очереди: ${res.sentCount}`;
+        } else if (res.sentCount > 0 && res.failedCount > 0) {
+          playOfflineFeedback();
+          triggerHaptic('offline');
+          bannerIcon.innerText = '⚠️';
+          bannerText.innerText = `Отправлено ${res.sentCount}, ошибка (${res.failedCount}): ${res.lastError}`;
+        } else if (res.failedCount > 0) {
+          playOfflineFeedback();
+          triggerHaptic('cancel');
+          bannerIcon.innerText = '⚠️';
+          bannerText.innerText = `Ошибка отправки: ${res.lastError}`;
+        } else {
+          bannerIcon.innerText = '📡';
+          bannerText.innerText = 'Очередь пуста';
+        }
+        undoTimer = setTimeout(resetBanner, 4500);
+      }
+
       btnSyncQueue.addEventListener('click', async () => {
         triggerHaptic('tap');
+        const saved = setSyncTopic(topicInput.value);
+        topicInput.value = saved;
+        if (syncUrlInput) {
+          syncUrlInput.value = setSyncUrl(syncUrlInput.value);
+        }
         btnSyncQueue.innerText = 'Отправка...';
-        await queue.syncAll();
+        await runQueueSyncWithFeedback();
         btnSyncQueue.innerText = 'Отправить очередь';
         closeModal();
       });
 
       queueBadge.addEventListener('click', () => {
         if (queue.getQueue().length > 0) {
-          queue.syncAll();
           triggerHaptic('tap');
+          runQueueSyncWithFeedback();
         } else {
+          topicInput.value = getSyncTopic();
+          if (syncUrlInput) syncUrlInput.value = getSyncUrl();
           settingsModal.classList.add('open');
         }
       });
@@ -1446,7 +1637,7 @@
       // Register PWA Service Worker for offline support and instantaneous startup
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
-          navigator.serviceWorker.register('sw.js?v=3.0').then((reg) => {
+          navigator.serviceWorker.register('sw.js?v=3.2').then((reg) => {
             console.log('SW registered:', reg.scope);
             reg.onupdatefound = () => {
               const installing = reg.installing;
